@@ -201,6 +201,42 @@ bool FileExistsInSystem(const wchar_t *name)
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+void AddPowerShell7(Settings &settings)
+{
+    const wchar_t *command = L"%ProgramFiles%\\PowerShell\\7\\pwsh.exe";
+    wchar_t path[MAX_PATH];
+    DWORD length = ExpandEnvironmentStringsW(command, path, MAX_PATH);
+    if (!length || length > MAX_PATH || path[0] == L'%' || settings.FindProfile(L"PowerShell 7"))
+        return;
+    DWORD attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return;
+
+    for (const Profile &existing : settings.Profiles)
+    {
+        wchar_t expanded[4096];
+        length = ExpandEnvironmentStringsW(existing.CommandLine.c_str(), expanded, ARRAYSIZE(expanded));
+        if (!length || length > ARRAYSIZE(expanded))
+            continue;
+        const wchar_t *start = expanded + wcsspn(expanded, L" \t");
+        bool quoted = *start == L'"';
+        if (quoted)
+            ++start;
+        size_t size = wcslen(path);
+        if (!_wcsnicmp(start, path, size) &&
+            (quoted ? start[size] == L'"' : !start[size] || start[size] == L' ' || start[size] == L'\t'))
+            return;
+    }
+
+    Profile profile;
+    profile.Name = L"PowerShell 7";
+    profile.CommandLine = std::wstring(L"\"") + command + L"\"";
+    profile.StartingDirectory = L"%USERPROFILE%";
+    profile.FontFace = L"Lucida Console";
+    profile.ColorScheme = L"LiberNT Dark";
+    settings.Profiles.push_back(profile);
+}
+
 const wchar_t *CursorName(Vt::CursorShape shape)
 {
     switch (shape)
@@ -379,6 +415,7 @@ Defaults()
         powershell.CommandLine = L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
         settings.Profiles.push_back(powershell);
     }
+    AddPowerShell7(settings);
     if (FileExistsInSystem(L"lxterm.exe"))
     {
         Profile ubuntu = cmd;
@@ -540,6 +577,7 @@ Load(std::wstring *error)
         }
     }
 
+    AddPowerShell7(settings);
     if (const Json::Value *schemes = root.Find(U"schemes"))
     {
         for (size_t i = 0; schemes->IsArray() && i < schemes->Size(); i++)
