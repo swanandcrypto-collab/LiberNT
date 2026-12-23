@@ -393,7 +393,8 @@ HRESULT CDesktopFolder::_ParseDisplayNameByParent(
             return E_OUTOFMEMORY;
 
         CComPtr<IShellFolder> pParentFolder;
-        SHBindToObject(NULL, pidlParent, NULL, IID_PPV_ARG(IShellFolder, &pParentFolder));
+        HRESULT bindStatus = SHBindToObject(NULL, pidlParent, NULL, IID_PPV_ARG(IShellFolder, &pParentFolder));
+        if (FAILED(bindStatus)) return bindStatus;
 
         CComHeapPtr<ITEMIDLIST> pidlChild;
         HRESULT hr = pParentFolder->ParseDisplayName(hwndOwner, pbc, lpszDisplayName,

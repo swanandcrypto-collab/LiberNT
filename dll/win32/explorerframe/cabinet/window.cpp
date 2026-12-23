@@ -4166,7 +4166,8 @@ CCabinetWindow::NavigateToAddress(LPCWSTR address)
     PCWSTR workingDirectory = NULL;
     if (tab && tab->Pidl && SHGetPathFromIDListW(tab->Pidl, directory) && PathIsDirectoryW(directory))
         workingDirectory = directory;
-    if (SUCCEEDED(SHParseDisplayName(text, NULL, &pidl, 0, NULL)))
+    HRESULT parseStatus = SHParseDisplayName(text, NULL, &pidl, 0, NULL);
+    if (SUCCEEDED(parseStatus))
     {
         SFGAOF attributes = 0;
         IShellFolder *parent;
@@ -4189,6 +4190,15 @@ CCabinetWindow::NavigateToAddress(LPCWSTR address)
             ShellExecuteW(m_hwnd, NULL, text, NULL, workingDirectory, SW_SHOWNORMAL);
         }
         ILFree(pidl);
+    }
+    else if (text[0] == L'\\' && text[1] == L'\\')
+    {
+        WCHAR reason[512] = {}, message[600];
+        DWORD code = HRESULT_FACILITY(parseStatus) == FACILITY_WIN32 ? HRESULT_CODE(parseStatus) : (DWORD)parseStatus;
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code,
+                       0, reason, _countof(reason), NULL);
+        StringCchPrintfW(message, _countof(message), L"0x%08lX\n%ls", (DWORD)parseStatus, reason);
+        MessageBoxW(m_hwnd, message, text, MB_ICONWARNING | MB_OK);
     }
     else if ((INT_PTR)ShellExecuteW(m_hwnd, NULL, text, NULL, workingDirectory, SW_SHOWNORMAL) <= 32)
         MessageBeep(MB_ICONWARNING);
