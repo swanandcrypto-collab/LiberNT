@@ -2898,6 +2898,47 @@ RECT DockLinkRect(const CatalogWindow &state, HDC dc, const RECT &client)
                 state.theme.Px(10) + state.theme.Px(20)};
 }
 
+// The active rows precede completed rows on both surfaces. Share the exact
+// painted bounds with the progress-only invalidation path, including DPI rounding.
+RECT ActiveRowRect(const CatalogWindow &state, const RECT &client, int index, bool queuePage)
+{
+    const Theme &theme = state.theme;
+    const int pad = theme.Px(queuePage ? 28 : 12);
+    const int height = theme.Px(queuePage ? 56 : 34);
+    const int gap = theme.Px(queuePage ? 6 : 8);
+    const int top = queuePage
+        ? theme.Px(20) + theme.Px(36) + theme.Px(16) + theme.Px(28) - state.queueScroll
+        : theme.Px(30) + theme.Px(8);
+    const int y = top + index * (height + gap);
+    return RECT{pad, y, client.right - pad, y + height};
+}
+
+void InvalidateDownloadRow(CatalogWindow &state, const QueueRow &changed)
+{
+    const bool queuePage = state.page == Page::Queue;
+    if (!queuePage && !state.dockVisible)
+        return;
+
+    int index = 0;
+    for (const QueueRow &row : state.queue)
+    {
+        if (&row == &changed)
+            break;
+        if (!RowFinished(row))
+            ++index;
+    }
+    if (!queuePage && index >= 3)
+        return;
+
+    HWND surface = queuePage ? state.queuePage : state.dock;
+    RECT client{}, visible{};
+    if (!surface || !GetClientRect(surface, &client))
+        return;
+    const RECT rect = ActiveRowRect(state, client, index, queuePage);
+    if (IntersectRect(&visible, &rect, &client))
+        InvalidateRect(surface, &visible, FALSE);
+}
+
 void PaintDock(CatalogWindow &state, HWND window)
 {
     PAINTSTRUCT paint{};
@@ -2923,12 +2964,12 @@ void PaintDock(CatalogWindow &state, HWND window)
     summary.right = link.left - theme.Px(8);
     DrawLine(dc, theme.label, theme.dim, QueueSummary(state), summary);
     DrawLine(dc, theme.label, theme.accentText, L"Open queue", link, DT_RIGHT);
-    int y = header.bottom + theme.Px(8);
+    int index = 0;
     for (const QueueRow *row : DockRows(state))
     {
-        RECT rect{pad, y, client.right - pad, y + theme.Px(34)};
-        DrawQueueRow(dc, theme, *row, rect, theme.Px(6), theme.Px(22), theme.ui, nullptr);
-        y += theme.Px(34) + theme.Px(8);
+        const RECT rect = ActiveRowRect(state, client, index++, false);
+        if (RectVisible(target, &rect))
+            DrawQueueRow(dc, theme, *row, rect, theme.Px(6), theme.Px(22), theme.ui, nullptr);
     }
     BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldBitmap);
@@ -3015,6 +3056,7 @@ void PaintQueuePage(CatalogWindow &state, HWND window)
     DrawLine(dc, theme.ui, theme.dim, state.queue.empty() ? std::wstring(L"Nothing to download or install") : QueueSummary(state), summary);
 
     int y = title.bottom + theme.Px(16) - state.queueScroll;
+    int activeIndex = 0;
     for (int pass = 0; pass < 2; ++pass)
     {
         bool header = false;
@@ -3029,14 +3071,17 @@ void PaintQueuePage(CatalogWindow &state, HWND window)
                 y += theme.Px(28);
                 header = true;
             }
-            RECT rect{left, y, right, y + theme.Px(56)};
+            const RECT rect = pass ? RECT{left, y, right, y + theme.Px(56)}
+                                   : ActiveRowRect(state, client, activeIndex++, true);
+            y = rect.bottom + theme.Px(6);
+            if (!RectVisible(target, &rect))
+                continue;
             std::wstring detail = WideFromUtf8(row.record.id) + L" · " + WideFromUtf8(row.record.version);
             if (row.stage == OperationStage::Failed && !row.error.empty())
                 detail = row.error;
             else if (row.stage == OperationStage::Complete && row.unregistered)
                 detail = L"May not be installed: its installer added no installed app.";
             DrawQueueRow(dc, theme, row, rect, theme.Px(8), theme.Px(32), theme.semibold, &detail);
-            y += theme.Px(56) + theme.Px(6);
         }
         if (header)
             y += theme.Px(10);
@@ -3733,6 +3778,19 @@ void ApplyOperationUpdate(CatalogWindow &state, const OperationUpdate &update)
     QueueRow *row = FindQueueRow(state, update.item);
     if (!row)
         return;
+    // Percentage changes never change layout, queue counts or available actions.
+    // Avoid repositioning the dock and repainting unrelated controls on every tick.
+    if (row->stage == OperationStage::Downloading && update.stage == OperationStage::Downloading)
+    {
+        const bool changed = ((row->total == 0) != (update.total == 0)) ||
+            ScaleProgress(row->received, row->total, 1000) != ScaleProgress(update.received, update.total, 1000) ||
+            ScaleProgress(row->received, row->total, 100) != ScaleProgress(update.received, update.total, 100);
+        row->received = update.received;
+        row->total = update.total;
+        if (changed)
+            InvalidateDownloadRow(state, *row);
+        return;
+    }
     const std::wstring name = update.packageName.empty() ? L"package" : update.packageName;
     const bool staged = row->stage != update.stage;
     row->stage = update.stage;
