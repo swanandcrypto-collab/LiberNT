@@ -444,6 +444,8 @@ private:
     BOOL  m_FillListIsRefresh;
     ULONG m_FillListGeneration;
     BOOL m_ChangeAddedDuringFill;
+    HDPA m_DesktopRefresh;
+    HRESULT CompleteDesktopRefresh(ULONG Generation, HRESULT result);
     DWORD m_dwPositionCookie;
     struct ITEM_POSITION
     {
@@ -947,6 +949,7 @@ CDefView::CDefView() :
     m_FillListIsRefresh(FALSE),
     m_FillListGeneration(0),
     m_ChangeAddedDuringFill(FALSE),
+    m_DesktopRefresh(NULL),
     m_dwPositionCookie(0)
 {
     ZeroMemory(&m_FolderSettings, sizeof(m_FolderSettings));
@@ -971,6 +974,8 @@ CDefView::CDefView() :
 CDefView::~CDefView()
 {
     TRACE(" destroying IShellView(%p)\n", this);
+
+    CancelFillList();
 
     ClearSavedItemPositions();
 
@@ -2718,11 +2723,68 @@ void CDefView::LV_RefreshItems()
 // - gets the objectlist from the shellfolder
 // - sorts the list
 // - fills the list into the view
+static void FreeDesktopRefresh(HDPA items)
+{
+    if (!items)
+        return;
+    for (int i = 0; i < DPA_GetPtrCount(items); ++i)
+        SHFree(DPA_FastGetPtr(items, i));
+    DPA_Destroy(items);
+}
+
 void CDefView::CancelFillList()
 {
     if (++m_FillListGeneration == 0)
         ++m_FillListGeneration;
+    FreeDesktopRefresh(m_DesktopRefresh);
+    m_DesktopRefresh = NULL;
     m_pEnumIDList.Release();
+}
+
+// Keep the previous desktop visible during asynchronous enumeration. Only the
+// final replacement runs with redraw disabled, never a posted continuation.
+HRESULT CDefView::CompleteDesktopRefresh(ULONG Generation, HRESULT result)
+{
+    HDPA items = m_DesktopRefresh;
+    m_DesktopRefresh = NULL;
+    m_pEnumIDList.Release();
+    if (Generation != m_FillListGeneration || m_Destroyed || !m_ListView)
+    {
+        FreeDesktopRefresh(items);
+        return E_ABORT;
+    }
+    if (FAILED(result))
+    {
+        FreeDesktopRefresh(items);
+        m_FillComplete = TRUE;
+        ClearSavedItemPositions();
+        return result;
+    }
+    if (m_ChangeAddedDuringFill)
+    {
+        // A shell notification changed the visible list while we were reading it.
+        FreeDesktopRefresh(items);
+        return FillList(TRUE);
+    }
+
+    m_ListView.SetRedraw(FALSE);
+    m_ListView.DeleteAllItems();
+    for (int i = 0; i < DPA_GetPtrCount(items); ++i)
+    {
+        if (Generation != m_FillListGeneration || m_Destroyed || !m_ListView)
+            break;
+        PCUITEMID_CHILD item = static_cast<PCUITEMID_CHILD>(DPA_FastGetPtr(items, i));
+        LV_AddItem(item);
+    }
+    FreeDesktopRefresh(items);
+    if (Generation == m_FillListGeneration && !m_Destroyed && m_ListView)
+        FinishFillList(); // Sort and restore saved positions before painting.
+    if (!m_Destroyed && m_ListView)
+    {
+        m_ListView.SetRedraw(TRUE);
+        m_ListView.InvalidateRect(NULL, FALSE);
+    }
+    return Generation == m_FillListGeneration ? S_OK : E_ABORT;
 }
 
 void CDefView::FinishFillList()
@@ -3188,7 +3250,9 @@ HRESULT CDefView::ContinueFillList(ULONG Generation)
     }
 
     Enumerator = m_pEnumIDList;
-    m_ListView.SetRedraw(FALSE);
+    const bool desktopRefresh = m_DesktopRefresh != NULL;
+    if (!desktopRefresh)
+        m_ListView.SetRedraw(FALSE);
     BatchStart = GetTickCount();
     do
     {
@@ -3201,12 +3265,27 @@ HRESULT CDefView::ContinueFillList(ULONG Generation)
             break;
         }
 
-        if (IncludeObject(pidl) == S_OK && m_ListView &&
-            !(m_ChangeAddedDuringFill && LV_FindItemByPidl(pidl) >= 0))
+        const bool include = IncludeObject(pidl) == S_OK;
+        if (Generation != m_FillListGeneration || m_Destroyed || !m_ListView)
+        {
+            SHFree(pidl);
+            break;
+        }
+        if (include && desktopRefresh)
+        {
+            if (DPA_AppendPtr(m_DesktopRefresh, pidl) < 0)
+            {
+                SHFree(pidl);
+                return CompleteDesktopRefresh(Generation, E_OUTOFMEMORY);
+            }
+            pidl = NULL; // The pending desktop owns the item now.
+        }
+        else if (include && !(m_ChangeAddedDuringFill && LV_FindItemByPidl(pidl) >= 0))
         {
             RestoreItemPosition(LV_AddItem(pidl));
         }
-        SHFree(pidl);
+        if (pidl)
+            SHFree(pidl);
         ++BatchCount;
 
         if (Generation != m_FillListGeneration || m_Destroyed || !m_ListView)
@@ -3214,7 +3293,7 @@ HRESULT CDefView::ContinueFillList(ULONG Generation)
     } while (BatchCount < DEFVIEW_ENUM_BATCH_ITEMS &&
              GetTickCount() - BatchStart < DEFVIEW_ENUM_BATCH_MS);
 
-    if (m_ListView)
+    if (!desktopRefresh && m_ListView)
     {
         m_ListView.SetRedraw(TRUE);
         m_ListView.InvalidateRect(NULL, FALSE);
@@ -3229,6 +3308,8 @@ HRESULT CDefView::ContinueFillList(ULONG Generation)
 
     if (Complete)
     {
+        if (desktopRefresh)
+            return CompleteDesktopRefresh(Generation, hr);
         m_pEnumIDList.Release();
         FinishFillList();
         return hr == S_FALSE ? S_OK : hr;
@@ -3236,8 +3317,11 @@ HRESULT CDefView::ContinueFillList(ULONG Generation)
 
     if (!PostMessage(SHV_FILL_LIST, 0, Generation))
     {
+        const HRESULT error = HRESULT_FROM_WIN32(GetLastError());
+        if (desktopRefresh)
+            return CompleteDesktopRefresh(Generation, error);
         m_pEnumIDList.Release();
-        return HRESULT_FROM_WIN32(GetLastError());
+        return error;
     }
     return S_OK;
 }
@@ -3274,8 +3358,24 @@ HRESULT CDefView::FillList(BOOL IsRefreshCommand)
         m_ListView.SendMessageW(LVM_SETCALLBACKMASK, LVIS_CUT, 0);
     }
 
+    const ULONG generation = m_FillListGeneration;
+    if (IsRefreshCommand && IsDesktop())
+    {
+        m_DesktopRefresh = DPA_Create(16);
+        if (!m_DesktopRefresh)
+        {
+            m_FillComplete = TRUE;
+            ClearSavedItemPositions();
+            return E_OUTOFMEMORY;
+        }
+        m_ChangeAddedDuringFill = FALSE;
+    }
     // get the itemlist from the shfolder
     hr = m_pSFParent->EnumObjects(m_hWnd, dFlags, &Enumerator);
+    if (generation != m_FillListGeneration || m_Destroyed || !m_ListView)
+        return E_ABORT;
+    if (m_DesktopRefresh && (hr != S_OK || !Enumerator))
+        return CompleteDesktopRefresh(generation, hr == S_OK ? E_UNEXPECTED : hr);
     if (hr != S_OK)
     {
         if (hr == S_FALSE)
@@ -3289,7 +3389,8 @@ HRESULT CDefView::FillList(BOOL IsRefreshCommand)
         return E_UNEXPECTED;
 
     m_pEnumIDList = Enumerator;
-    m_ChangeAddedDuringFill = FALSE;
+    if (!m_DesktopRefresh)
+        m_ChangeAddedDuringFill = FALSE;
     if (!PostMessage(SHV_FILL_LIST, 0, m_FillListGeneration))
         return ContinueFillList(m_FillListGeneration);
     return S_OK;
@@ -4999,6 +5100,10 @@ LRESULT CDefView::OnChangeNotify(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL &
         }
     }
 
+    if (m_DesktopRefresh && (lEvent & (SHCNE_CREATE | SHCNE_MKDIR | SHCNE_DELETE |
+        SHCNE_RMDIR | SHCNE_RENAMEFOLDER | SHCNE_RENAMEITEM | SHCNE_DRIVEADD | SHCNE_DRIVEREMOVED)))
+        m_ChangeAddedDuringFill = TRUE;
+
     switch (lEvent)
     {
         case SHCNE_MKDIR:
@@ -5298,8 +5403,9 @@ HRESULT WINAPI CDefView::Refresh()
         _MergeMenus();
     }
 
-    m_ListView.DeleteAllItems();
-    FillList();
+    if (!IsDesktop())
+        m_ListView.DeleteAllItems();
+    const HRESULT result = FillList();
 
     if (m_bmenuBarInitialized)
     {
@@ -5307,7 +5413,7 @@ HRESULT WINAPI CDefView::Refresh()
         _MergeMenus();
     }
 
-    return S_OK;
+    return IsDesktop() ? result : S_OK;
 }
 
 HRESULT WINAPI CDefView::CreateViewWindow(IShellView *lpPrevView, LPCFOLDERSETTINGS lpfs, IShellBrowser *psb, RECT *prcView, HWND *phWnd)
